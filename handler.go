@@ -5,8 +5,9 @@ import (
 	"fmt"
 	"io/ioutil"
 	"net/http"
-
+	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/gorilla/websocket"
@@ -44,6 +45,7 @@ func injectAnchor(html []byte) string {
 type markupHandler struct {
 	initialFileName string
 	fw              *fsnotify.Watcher
+	mu              sync.Mutex // protects current and subscribers
 	subscribers     []*websocket.Conn
 	current         []byte
 }
@@ -64,7 +66,8 @@ func (m *markupHandler) Close() error {
 
 // TODO: It should be return err
 func (m *markupHandler) AddFile(filename string) {
-	if err := m.fw.Add(filename); err != nil {
+	// Watch the directory so that replacing the file does not remove the watch.
+	if err := m.fw.Add(filepath.Dir(filename)); err != nil {
 		logPrintln(err)
 		panic(err)
 	}
@@ -73,24 +76,44 @@ func (m *markupHandler) AddFile(filename string) {
 func (m *markupHandler) Start() {
 	for {
 		select {
-		case event := <-m.fw.Events:
-			logPrintln("event:", event)
-			result := markdownFileToHTML(event.Name)
-			lines := diffLines(string(m.current), string(result))
-			m.current = result
-			msg := createMessage(result, m.initialFileName, lines)
-
-			for i, ws := range m.subscribers {
-				if err := ws.WriteMessage(websocket.TextMessage, msg); err != nil {
-					logPrintln("WriteMessage Error:", err)
-					m.subscribers = append(m.subscribers[:i], m.subscribers[i+1:]...)
-				}
+		case event, ok := <-m.fw.Events:
+			if !ok {
+				return
 			}
-		case err := <-m.fw.Errors:
+			m.handleEvent(event)
+		case err, ok := <-m.fw.Errors:
+			if !ok {
+				return
+			}
 			logPrintln("Watch Error:", err)
-			return
 		}
 	}
+}
+
+func (m *markupHandler) handleEvent(event fsnotify.Event) {
+	if event.Op&(fsnotify.Create|fsnotify.Write) == 0 || filepath.Clean(event.Name) != filepath.Clean(m.initialFileName) {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	result, err := markdownFileToHTML(m.initialFileName)
+	if err != nil {
+		// A later rename may already have removed the file again.
+		logPrintln(err)
+		return
+	}
+	lines := diffLines(string(m.current), string(result))
+	m.current = result
+	msg := createMessage(result, m.initialFileName, lines)
+	connected := m.subscribers[:0]
+	for _, ws := range m.subscribers {
+		if err := ws.WriteMessage(websocket.TextMessage, msg); err != nil {
+			logPrintln("WriteMessage Error:", err)
+			continue
+		}
+		connected = append(connected, ws)
+	}
+	m.subscribers = connected
 }
 
 var upgrader = websocket.Upgrader{
@@ -110,16 +133,11 @@ func (m *markupHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	m.AddFile(m.initialFileName)
 
-	result := markdownFileToHTML(m.initialFileName)
-	m.current = result
-	msg := createMessage(result, m.initialFileName, []int{})
-	if err = ws.WriteMessage(websocket.TextMessage, msg); err != nil {
+	if err := m.subscribe(ws); err != nil {
 		logPrintln(err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		ws.Close()
 		return
 	}
-
-	m.subscribers = append(m.subscribers, ws)
 
 	for {
 		if _, _, err := ws.ReadMessage(); err != nil {
@@ -130,11 +148,26 @@ func (m *markupHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ws.Close()
 }
 
-func markdownFileToHTML(filename string) []byte {
+func (m *markupHandler) subscribe(ws *websocket.Conn) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	result, err := markdownFileToHTML(m.initialFileName)
+	if err != nil {
+		return err
+	}
+	m.current = result
+	msg := createMessage(result, m.initialFileName, []int{})
+	if err := ws.WriteMessage(websocket.TextMessage, msg); err != nil {
+		return err
+	}
+	m.subscribers = append(m.subscribers, ws)
+	return nil
+}
+
+func markdownFileToHTML(filename string) ([]byte, error) {
 	bytes, err := ioutil.ReadFile(filename)
 	if err != nil {
-		logPrintln(err)
-		panic(err)
+		return nil, err
 	}
 
 	return blackfriday.Run(
@@ -143,5 +176,5 @@ func markdownFileToHTML(filename string) []byte {
 		blackfriday.WithRenderer(newRenderer(blackfriday.HTMLRendererParameters{
 			Flags: blackfriday.CommonHTMLFlags,
 		})),
-	)
+	), nil
 }
